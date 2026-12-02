@@ -1,3 +1,4 @@
+import { mountSwitchyard } from './switchyard.js';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
@@ -69,6 +70,7 @@ export function createApp(gw: Gateway, demo?: DemoIdentity) {
     next();
   });
   app.use(express.json({ limit: '64kb', strict: true }));
+  mountSwitchyard(app, gw.db, gw.c);
   app.get('/health/live', (_req, res) => res.json({ status: 'alive' }));
   app.get('/health/ready', async (_req, res) => {
     try {
