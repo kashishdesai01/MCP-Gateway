@@ -19,6 +19,7 @@ export const policySchema: Schema = {
               repo: { type: 'String' },
               readPrivate: { type: 'Boolean' },
               readUntrusted: { type: 'Boolean' },
+              humanApproved: { type: 'Boolean' },
             },
           },
         },
@@ -29,7 +30,7 @@ export const policySchema: Schema = {
 export const defaultPolicy = `permit(principal, action == Gw::Action::"call", resource)
 when { context.repo == "demo/public" || context.repo == "demo/private" };
 forbid(principal, action, resource)
-when { resource.effect == "write" && context.readPrivate };`;
+when { resource.effect == "write" && context.readPrivate && !context.humanApproved };`;
 export function validatePolicy(text: string) {
   if (Buffer.byteLength(text) > 32_768) throw new GatewayError('policy_too_large', 400);
   const result = validate({ schema: policySchema, policies: { staticPolicies: text } });
@@ -40,6 +41,7 @@ export interface PolicyFacts {
   repo: string;
   readPrivate: boolean;
   readUntrusted: boolean;
+  humanApproved?: boolean;
 }
 export function evaluate(
   policy: string,
@@ -55,7 +57,7 @@ export function evaluate(
     principal,
     action: { type: 'Gw::Action', id: 'call' },
     resource,
-    context: { ...context },
+    context: { ...context, humanApproved: context.humanApproved ?? false },
     schema: policySchema,
     validateRequest: true,
     policies: { staticPolicies: policy },

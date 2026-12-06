@@ -8,9 +8,10 @@ export async function provisionRuntime(db: Database) {
     throw new Error('Local runtime provisioning requires a gateway_* database');
   await db.pool.query(`GRANT CONNECT ON DATABASE "${name}" TO gateway_runtime`);
   await db.pool.query('GRANT USAGE ON SCHEMA public TO gateway_runtime');
-  await db.pool.query('GRANT SELECT ON users,connectors,delegation_connectors TO gateway_runtime');
+  await db.pool.query('GRANT SELECT ON users TO gateway_runtime');
+  await db.pool.query('GRANT SELECT,INSERT ON connectors,delegation_connectors TO gateway_runtime');
   await db.pool.query(
-    'GRANT SELECT,INSERT,UPDATE ON delegations,tool_pins,operations,audit_heads TO gateway_runtime',
+    'GRANT SELECT,INSERT,UPDATE ON delegations,tool_pins,operations,audit_heads,publication_reviews TO gateway_runtime',
   );
   await db.pool.query('GRANT SELECT,INSERT ON audit_events,policy_versions TO gateway_runtime');
 }

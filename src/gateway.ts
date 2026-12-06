@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Config } from './config.js';
 import type { Database, Tx } from './db.js';
 import type { Identity } from './auth.js';
@@ -30,6 +31,24 @@ interface Operation {
   result_envelope: string | null;
 }
 type ToolResult = ReturnType<typeof filterResult>;
+interface OwnerExecution {
+  owner: string;
+  delegationId: string;
+  reviewId?: string;
+}
+interface PublicationReview {
+  id: string;
+  owner_id: string;
+  delegation_id: string;
+  connector_id: string;
+  operation_id: string;
+  payload_envelope: string;
+  payload_digest: string;
+  policy_version: number;
+  pin_hash: string;
+  consumed_at: string | null;
+  valid: boolean;
+}
 
 export class Gateway {
   constructor(
@@ -54,17 +73,18 @@ export class Gateway {
       )
     ).rows;
   }
-  decision(d: Delegation, name: string, repo: string) {
+  decision(d: Delegation, name: string, repo: string, humanApproved = false) {
     const { effect } = toolFor(name);
     const context: PolicyFacts = {
       repo,
       readPrivate: d.read_private,
       readUntrusted: d.read_untrusted,
+      humanApproved,
     };
     const agent = evaluate(d.agent_policy, 'Agent', d.id, name, effect, context);
     const owner = evaluate(d.owner_policy, 'User', d.owner_id, name, effect, context);
     // Mandatory boundary cannot be weakened by editing Cedar policy.
-    if (effect === 'write' && d.read_private)
+    if (effect === 'write' && d.read_private && !humanApproved)
       return { allowed: false, reasons: ['private_to_external_sink'] };
     return {
       allowed: agent.allowed && owner.allowed,
@@ -79,6 +99,15 @@ export class Gateway {
     connectorName: string,
     name: string,
     args: unknown,
+  ): Promise<ToolResult> {
+    return this.execute(identity, connectorName, name, args);
+  }
+  private async execute(
+    identity: Identity,
+    connectorName: string,
+    name: string,
+    args: unknown,
+    execution?: OwnerExecution,
   ): Promise<ToolResult> {
     const spec = toolFor(name);
     const parsed = parseArguments(name, args);
@@ -101,7 +130,43 @@ export class Gateway {
           [connector.id, name],
         )
       ).rows[0];
-      const decision = this.decision(current, name, parsed.repo);
+      if (execution)
+        invariant(
+          current.owner_id === execution.owner && current.id === execution.delegationId,
+          'not_found',
+          404,
+        );
+      let humanApproved = false;
+      if (execution?.reviewId) {
+        const review = (
+          await tx.query<PublicationReview>(
+            'SELECT *, expires_at > now() AS valid FROM publication_reviews WHERE id=$1 FOR UPDATE',
+            [execution.reviewId],
+          )
+        ).rows[0];
+        invariant(
+          review &&
+            review.owner_id === execution.owner &&
+            review.delegation_id === current.id &&
+            review.connector_id === connector.id &&
+            review.operation_id === parsed.id &&
+            review.payload_digest === argsDigest &&
+            name === 'create_issue',
+          'review_mismatch',
+          409,
+        );
+        // A consumed review can only replay its already-bound operation. No new dispatch.
+        if (!review.consumed_at) {
+          invariant(review.valid, 'review_expired', 409);
+          invariant(
+            review.policy_version === current.policy_version && review.pin_hash === hash,
+            'review_stale',
+            409,
+          );
+        }
+        humanApproved = true;
+      }
+      const decision = this.decision(current, name, parsed.repo, humanApproved);
       const denial = !pin
         ? 'tool_not_approved'
         : pin.approved_hash !== hash
@@ -146,6 +211,13 @@ export class Gateway {
         });
         return { denied: 'delegation_busy' };
       }
+      if (execution?.reviewId) {
+        const consumed = await tx.query(
+          'UPDATE publication_reviews SET consumed_at=now() WHERE id=$1 AND consumed_at IS NULL RETURNING id',
+          [execution.reviewId],
+        );
+        invariant(consumed.rowCount === 1, 'review_already_consumed', 409);
+      }
       // Conservative taint reservation BEFORE any dispatch. Failed reads can overtaint, never undertaint.
       const privateSource =
         spec.source === 'private' ||
@@ -168,6 +240,10 @@ export class Gateway {
         pinHash: hash,
         policyVersion: current.policy_version,
         reasons: decision.reasons,
+        actor: execution?.owner ?? null,
+        reviewId: execution?.reviewId ?? null,
+        humanApproved,
+        readPrivate: current.read_private,
       });
       return { admitted: true };
     });
@@ -196,6 +272,118 @@ export class Gateway {
       if (error instanceof GatewayError && error.code === 'operation_fenced') throw error;
       throw new GatewayError('upstream_outcome_unknown', 502);
     }
+  }
+  private async ownedIdentity(owner: string, delegationId: string): Promise<Identity> {
+    const row = (
+      await this.db.pool.query<{ issuer: string; subject: string; client_id: string }>(
+        'SELECT issuer,subject,client_id FROM delegations WHERE id=$1 AND owner_id=$2',
+        [delegationId, owner],
+      )
+    ).rows[0];
+    invariant(row, 'not_found', 404);
+    return { issuer: row.issuer, subject: row.subject, clientId: row.client_id, admin: false };
+  }
+  async ownerCall(
+    owner: string,
+    delegationId: string,
+    connectorName: string,
+    name: string,
+    args: unknown,
+  ) {
+    return this.execute(await this.ownedIdentity(owner, delegationId), connectorName, name, args, {
+      owner,
+      delegationId,
+    });
+  }
+  async draftPublication(
+    owner: string,
+    delegationId: string,
+    connectorName: string,
+    args: unknown,
+  ) {
+    const identity = await this.ownedIdentity(owner, delegationId);
+    const d = await this.delegation(identity);
+    const connector = (await this.connectors(d)).find((c) => c.name === connectorName);
+    invariant(connector, 'connector_unavailable');
+    const input = parseArguments('create_issue', args);
+    const hash = definitionHash(await this.upstream.definition(connector, 'create_issue'));
+    const id = randomUUID();
+    const operationId = randomUUID();
+    const digest = keyedDigest(this.c.auditKey, input.upstream);
+    const payload = { ...input.upstream, operationId };
+    await this.db.tx(async (tx) => {
+      const current = await this.delegation(identity, tx, true);
+      invariant(current.owner_id === owner, 'not_found', 404);
+      invariant(
+        (await this.connectors(current, tx)).some((c) => c.id === connector.id),
+        'connector_unavailable',
+      );
+      const pin = (
+        await tx.query<{ approved_hash: string }>(
+          'SELECT approved_hash FROM tool_pins WHERE connector_id=$1 AND tool_name=$2',
+          [connector.id, 'create_issue'],
+        )
+      ).rows[0];
+      invariant(pin?.approved_hash === hash, 'tool_not_approved');
+      const decision = this.decision(current, 'create_issue', input.repo, true);
+      invariant(decision.allowed, 'review_policy_denied');
+      await tx.query(
+        `INSERT INTO publication_reviews
+        (id,owner_id,delegation_id,connector_id,operation_id,payload_envelope,payload_digest,policy_version,pin_hash)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [
+          id,
+          owner,
+          delegationId,
+          connector.id,
+          operationId,
+          seal(this.c.masterKey, payload, `review:${id}`),
+          digest,
+          current.policy_version,
+          hash,
+        ],
+      );
+      await appendAudit(tx, delegationId, {
+        kind: 'publication_drafted',
+        reviewId: id,
+        operationId,
+        actor: owner,
+        argsDigest: digest,
+        policyVersion: current.policy_version,
+      });
+    });
+    return {
+      id,
+      operationId,
+      connector: connector.name,
+      delegationId,
+      payload: input.upstream,
+      payloadDigest: digest,
+      expiresInSeconds: 900,
+    };
+  }
+  async publishReview(owner: string, id: string, expectedDigest: string) {
+    const review = (
+      await this.db.pool.query<PublicationReview & { connector_name: string }>(
+        `SELECT r.*, c.name AS connector_name FROM publication_reviews r
+       JOIN connectors c ON c.id=r.connector_id WHERE r.id=$1 AND r.owner_id=$2`,
+        [id, owner],
+      )
+    ).rows[0];
+    invariant(review, 'not_found', 404);
+    invariant(review.payload_digest === expectedDigest, 'review_mismatch', 409);
+    const payload = unseal<Record<string, unknown>>(
+      this.c.masterKey,
+      review.payload_envelope,
+      `review:${id}`,
+    );
+    return this.execute(
+      await this.ownedIdentity(owner, review.delegation_id),
+      review.connector_name,
+      'create_issue',
+      payload,
+      { owner, delegationId: review.delegation_id, reviewId: id },
+    );
   }
   private async finish(
     delegation: string,

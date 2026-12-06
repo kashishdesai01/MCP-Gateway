@@ -17,6 +17,16 @@ export interface Upstream {
   definition(connector: Connector, tool: string): Promise<Tool>;
   call(connector: Connector, tool: string, args: Record<string, unknown>): Promise<unknown>;
 }
+// Stable gateway operation names map to the current GitHub API. No caller controls method.
+export function upstreamInvocation(
+  connector: Pick<Connector, 'kind'>,
+  name: string,
+  args: Record<string, unknown>,
+) {
+  return connector.kind === 'github' && name === 'create_issue'
+    ? { name: 'issue_write', arguments: { ...args, method: 'create' } }
+    : { name, arguments: args };
+}
 export const definitionHash = (tool: Tool) => digest(tool);
 export function checkEndpoint(connector: Connector, mode: Config['MODE']) {
   const u = new URL(connector.endpoint);
@@ -118,14 +128,15 @@ export class McpUpstream implements Upstream {
         if (!cursor) break;
       }
       invariant(!cursor, 'catalog_limit', 502);
-      const selected = all.filter((t) => t.name === tool);
+      const upstreamName = upstreamInvocation(connector, tool, {}).name;
+      const selected = all.filter((t) => t.name === upstreamName);
       invariant(selected.length === 1, 'upstream_tool_missing', 502);
       return selected[0]!;
     });
   }
   async call(connector: Connector, name: string, args: Record<string, unknown>) {
     return this.withClient(connector, (client) =>
-      client.callTool({ name, arguments: args }, { timeout: 15_000 }),
+      client.callTool(upstreamInvocation(connector, name, args), { timeout: 15_000 }),
     );
   }
 }
