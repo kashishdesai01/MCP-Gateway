@@ -26,6 +26,10 @@ export const registry = {
       .object({
         operationId,
         ...repo,
+        ref: z
+          .string()
+          .regex(/^[a-f0-9]{40}$/i)
+          .optional(),
         path: z
           .string()
           .min(1)

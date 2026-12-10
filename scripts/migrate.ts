@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { Database } from '../src/db.js';
 export async function migrate(db: Database) {
-  for (const file of ['001_init.sql', '002_publication_reviews.sql']) {
+  for (const file of ['001_init.sql', '002_publication_reviews.sql', '003_investigations.sql']) {
     const sql = await readFile(new URL(`../migrations/${file}`, import.meta.url), 'utf8');
     await db.tx(async (tx) => {
       await tx.query(sql);

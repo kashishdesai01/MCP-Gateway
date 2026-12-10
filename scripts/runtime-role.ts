@@ -11,7 +11,7 @@ export async function provisionRuntime(db: Database) {
   await db.pool.query('GRANT SELECT ON users TO gateway_runtime');
   await db.pool.query('GRANT SELECT,INSERT ON connectors,delegation_connectors TO gateway_runtime');
   await db.pool.query(
-    'GRANT SELECT,INSERT,UPDATE ON delegations,tool_pins,operations,audit_heads,publication_reviews TO gateway_runtime',
+    'GRANT SELECT,INSERT,UPDATE ON delegations,tool_pins,operations,audit_heads,publication_reviews,investigations,model_budget,model_requests TO gateway_runtime',
   );
   await db.pool.query('GRANT SELECT,INSERT ON audit_events,policy_versions TO gateway_runtime');
 }
