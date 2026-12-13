@@ -4,6 +4,15 @@ test('real Keycloak authorization code PKCE login and authenticated gateway acce
 }) => {
   const password = process.env.KEYCLOAK_TEST_PASSWORD;
   if (!password) throw new Error('KEYCLOAK_TEST_PASSWORD required; start npm run demo:oidc');
+  let refreshes = 0;
+  await page.route('**/protocol/openid-connect/token', async (route) => {
+    const grant = new URLSearchParams(route.request().postData() ?? '').get('grant_type');
+    if (grant === 'refresh_token') refreshes++;
+    const response = await route.fetch();
+    const data = await response.json();
+    // Force the browser to renew promptly; the actual token and exchange remain Keycloak's.
+    await route.fulfill({ response, json: { ...data, expires_in: 1 } });
+  });
   await page.goto('/');
   await page.getByRole('button', { name: 'Sign in with your organization' }).click();
   await expect(page).toHaveURL(/localhost:18090/);
@@ -24,10 +33,15 @@ test('real Keycloak authorization code PKCE login and authenticated gateway acce
   expect(claims.azp).toBe('gateway-console');
   expect(claims.realm_access.roles).toContain('gateway-admin');
   await expect(page).toHaveURL('http://localhost:3100/');
-  await expect(page.getByText('Support triage', { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole('cell').filter({ has: page.getByText('Support triage', { exact: true }) }),
+  ).toBeVisible();
+  await page.waitForTimeout(1200);
   await page.getByRole('button', { name: 'Workbench', exact: true }).click();
+  await page.getByLabel('Repository', { exact: true }).fill('demo/public');
   await page.getByRole('button', { name: 'Execute call' }).click();
-  await expect(page.locator('.output')).toContainText('resultType');
+  await expect(page.locator('.output')).toContainText('content');
   expect(await page.locator('.alert.error').count()).toBe(0);
+  expect(refreshes).toBeGreaterThan(0);
   await page.screenshot({ path: '.local/reports/oidc-login.png', fullPage: true });
 });

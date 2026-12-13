@@ -5,7 +5,7 @@ import { canonical, digest, seal, unseal } from '../src/crypto.js';
 import { defaultPolicy, evaluate, validatePolicy } from '../src/policy.js';
 import { identityFromClaims } from '../src/auth.js';
 import { parseArguments, filterResult } from '../src/tools.js';
-import { checkEndpoint } from '../src/upstream.js';
+import { checkEndpoint, upstreamInvocation } from '../src/upstream.js';
 import { config } from '../src/config.js';
 import { localKeys } from '../scripts/local-keys.js';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
@@ -121,6 +121,22 @@ describe('identity, arguments and upstream boundaries', () => {
     );
     expect(filterResult({ token: 'ghp_' + 'a'.repeat(30) }).content[0]?.text).toContain('REDACTED');
     expect(() => filterResult('a'.repeat(70_000))).toThrow('result_limit');
+  });
+  it('maps only issue creation to GitHub issue_write with a fixed create method', () => {
+    expect(
+      upstreamInvocation({ kind: 'github' }, 'create_issue', {
+        owner: 'company',
+        repo: 'service',
+        method: 'update',
+      }),
+    ).toEqual({
+      name: 'issue_write',
+      arguments: { owner: 'company', repo: 'service', method: 'create' },
+    });
+    expect(upstreamInvocation({ kind: 'fixture' }, 'create_issue', { title: 'hello' })).toEqual({
+      name: 'create_issue',
+      arguments: { title: 'hello' },
+    });
   });
   it('rejects arbitrary upstream URLs and fixture endpoints in production', () => {
     const connector = {

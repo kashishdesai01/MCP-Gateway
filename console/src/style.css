@@ -707,3 +707,52 @@ footer {
     flex-wrap: wrap;
   }
 }
+
+.context-bar {
+  display: flex;
+  align-items: center;
+  gap: 32px;
+}
+.context-bar label {
+  min-width: 220px;
+  margin: 0;
+}
+.review-card {
+  margin-top: 24px;
+  padding: 18px;
+  border: 1px solid #abc8a5;
+  border-radius: 8px;
+  background: #f4f8f0;
+}
+.review-card input[type='checkbox'] {
+  display: inline;
+  width: auto;
+  margin-right: 10px;
+}
+@media (max-width: 800px) {
+  .context-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+}
+
+.investigation-timeline {
+  padding-left: 22px;
+  font-size: 12px;
+}
+.investigation-timeline li {
+  padding: 10px 0;
+  border-bottom: 1px solid #e0e7de;
+}
+.investigation-timeline p {
+  color: #64766b;
+  line-height: 1.6;
+  margin: 5px 0;
+}
+.finding {
+  margin-top: 24px;
+}
+.stat .revision {
+  font-size: 20px;
+}

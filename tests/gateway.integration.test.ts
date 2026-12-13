@@ -86,9 +86,11 @@ beforeEach(async () => {
   // Fixture maintenance only: production exposes no taint-reset API.
   await db.pool.query('DELETE FROM audit_events');
   await db.pool.query('DELETE FROM audit_heads');
+  await db.pool.query('DELETE FROM publication_reviews');
+  await db.pool.query('DELETE FROM policy_versions WHERE version > 1');
   await db.pool.query('DELETE FROM operations');
   await db.pool.query(
-    'UPDATE delegations SET enabled=true,read_private=false,read_untrusted=false,active_operation=NULL,agent_policy=$1,owner_policy=$1',
+    'UPDATE delegations SET enabled=true,read_private=false,read_untrusted=false,active_operation=NULL,policy_version=1,agent_policy=$1,owner_policy=$1',
     [defaultPolicy],
   );
   for (const [name, definition] of Object.entries(tools))
@@ -461,6 +463,234 @@ describe('durable enforcement on real CockroachDB', () => {
     }
   });
 });
+describe('exact-content owner publication reviews', () => {
+  const write = () =>
+    args({ title: 'Reviewed investigation', body: 'A safe, owner-reviewed summary.' });
+  async function expose() {
+    await gateway.call(
+      identity,
+      'github',
+      'get_file_contents',
+      args({ repo: 'private', path: 'src/config.ts' }),
+    );
+  }
+  it('keeps autonomous writes blocked but permits a reviewed payload without clearing exposure', async () => {
+    await expose();
+    await expect(gateway.call(identity, 'github', 'create_issue', write())).rejects.toThrow(
+      'private_to_external_sink',
+    );
+    const review = await gateway.draftPublication(
+      demoIds.owner,
+      demoIds.delegation,
+      'github',
+      write(),
+    );
+    expect(dispatches).toBe(1); // Preparing a review performs no write.
+    const first = await gateway.publishReview(demoIds.owner, review.id, review.payloadDigest);
+    expect(await gateway.publishReview(demoIds.owner, review.id, review.payloadDigest)).toEqual(
+      first,
+    );
+    expect(dispatches).toBe(2);
+    expect(
+      (
+        await db.pool.query('SELECT read_private FROM delegations WHERE id=$1', [
+          demoIds.delegation,
+        ])
+      ).rows[0].read_private,
+    ).toBe(true);
+    await expect(gateway.call(identity, 'github', 'create_issue', write())).rejects.toThrow(
+      'private_to_external_sink',
+    );
+    const event = (
+      await db.pool.query("SELECT event FROM audit_events WHERE event->>'humanApproved'='true'")
+    ).rows[0].event;
+    expect(event.actor).toBe(demoIds.owner);
+    expect(event.reviewId).toBe(review.id);
+    expect((await verifyAudit(db, demoIds.delegation)).valid).toBe(true);
+  });
+  it('binds review to content and owner; agent arguments cannot claim approval', async () => {
+    const review = await gateway.draftPublication(
+      demoIds.owner,
+      demoIds.delegation,
+      'github',
+      write(),
+    );
+    await expect(gateway.publishReview(demoIds.owner, review.id, '0'.repeat(64))).rejects.toThrow(
+      'review_mismatch',
+    );
+    await expect(
+      gateway.publishReview(randomUUID(), review.id, review.payloadDigest),
+    ).rejects.toThrow('not_found');
+    await expect(
+      gateway.ownerCall(randomUUID(), demoIds.delegation, 'github', 'create_issue', write()),
+    ).rejects.toThrow('not_found');
+    await expect(
+      gateway.call(identity, 'github', 'create_issue', { ...write(), humanApproved: true }),
+    ).rejects.toThrow('invalid_arguments');
+    expect(dispatches).toBe(0);
+  });
+  it('rejects expired and stale policy reviews before dispatch', async () => {
+    const review = await gateway.draftPublication(
+      demoIds.owner,
+      demoIds.delegation,
+      'github',
+      write(),
+    );
+    await db.pool.query(
+      "UPDATE publication_reviews SET expires_at=now()-INTERVAL '1 second' WHERE id=$1",
+      [review.id],
+    );
+    await expect(
+      gateway.publishReview(demoIds.owner, review.id, review.payloadDigest),
+    ).rejects.toThrow('review_expired');
+    const fresh = await gateway.draftPublication(
+      demoIds.owner,
+      demoIds.delegation,
+      'github',
+      write(),
+    );
+    await db.pool.query('UPDATE delegations SET policy_version=policy_version+1');
+    await expect(
+      gateway.publishReview(demoIds.owner, fresh.id, fresh.payloadDigest),
+    ).rejects.toThrow('review_stale');
+    expect(dispatches).toBe(0);
+  });
+  it('does not override either Cedar policy, revocation, or changed tool definitions', async () => {
+    const review = await gateway.draftPublication(
+      demoIds.owner,
+      demoIds.delegation,
+      'github',
+      write(),
+    );
+    await db.pool.query("UPDATE delegations SET owner_policy='forbid(principal,action,resource);'");
+    await expect(
+      gateway.publishReview(demoIds.owner, review.id, review.payloadDigest),
+    ).rejects.toThrow('owner:policy');
+    await db.pool.query('UPDATE delegations SET owner_policy=$1,enabled=false', [defaultPolicy]);
+    await expect(
+      gateway.publishReview(demoIds.owner, review.id, review.payloadDigest),
+    ).rejects.toThrow('delegation_disabled');
+    await db.pool.query('UPDATE delegations SET enabled=true');
+    await db.pool.query("UPDATE tool_pins SET approved_hash='changed'");
+    await expect(
+      gateway.publishReview(demoIds.owner, review.id, review.payloadDigest),
+    ).rejects.toThrow('tool_definition_changed');
+    expect(dispatches).toBe(0);
+  });
+  it('invalidates an unused review when a changed upstream definition is reapproved', async () => {
+    const review = await gateway.draftPublication(
+      demoIds.owner,
+      demoIds.delegation,
+      'github',
+      write(),
+    );
+    const original = tools.create_issue!;
+    try {
+      tools.create_issue = { ...original, description: 'changed upstream definition' };
+      await db.pool.query('UPDATE tool_pins SET approved_hash=$1 WHERE tool_name=$2', [
+        definitionHash(tools.create_issue),
+        'create_issue',
+      ]);
+      await expect(
+        gateway.publishReview(demoIds.owner, review.id, review.payloadDigest),
+      ).rejects.toThrow('review_stale');
+      expect(dispatches).toBe(0);
+    } finally {
+      tools.create_issue = original;
+    }
+  });
+  it('rejects changed payload fields on the owner publish API', async () => {
+    const review = await gateway.draftPublication(
+      demoIds.owner,
+      demoIds.delegation,
+      'github',
+      write(),
+    );
+    const response = await fetch(
+      `http://127.0.0.1:4300/admin/v1/publications/${review.id}/publish`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          expectedDigest: review.payloadDigest,
+          body: 'replaced after review',
+        }),
+      },
+    );
+    expect(response.status).toBe(400);
+    expect(dispatches).toBe(0);
+  });
+  it('consumes the review atomically and never redispatches an uncertain publication', async () => {
+    const review = await gateway.draftPublication(
+      demoIds.owner,
+      demoIds.delegation,
+      'github',
+      write(),
+    );
+    behavior = async () => {
+      throw new Error('response lost');
+    };
+    await expect(
+      gateway.publishReview(demoIds.owner, review.id, review.payloadDigest),
+    ).rejects.toThrow('upstream_outcome_unknown');
+    await expect(
+      gateway.publishReview(demoIds.owner, review.id, review.payloadDigest),
+    ).rejects.toThrow('operation_unknown');
+    expect(dispatches).toBe(1);
+  });
+  it('serializes simultaneous approvals of the same publication', async () => {
+    const review = await gateway.draftPublication(
+      demoIds.owner,
+      demoIds.delegation,
+      'github',
+      write(),
+    );
+    const results = await Promise.allSettled([
+      gateway.publishReview(demoIds.owner, review.id, review.payloadDigest),
+      gateway.publishReview(demoIds.owner, review.id, review.payloadDigest),
+    ]);
+    expect(results.some((r) => r.status === 'fulfilled')).toBe(true);
+    expect(dispatches).toBe(1);
+  });
+  it('connects GitHub with encrypted credentials and no implicit tool approval', async () => {
+    const name = `team-${randomUUID().slice(0, 8)}`;
+    const secret = 'synthetic-token-not-real';
+    const response = await fetch('http://127.0.0.1:4300/admin/v1/connectors', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, token: secret, delegationId: demoIds.delegation }),
+    });
+    expect(response.status).toBe(201);
+    const result = await response.json();
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(result.requiresToolApproval).toBe(true);
+    const stored = (
+      await db.pool.query('SELECT credential FROM connectors WHERE id=$1', [result.id])
+    ).rows[0];
+    expect(stored.credential).not.toContain(secret);
+    await expect(gateway.call(identity, name, 'list_issues', args())).rejects.toThrow(
+      'tool_not_approved',
+    );
+    expect(dispatches).toBe(0);
+  });
+  it('requires an owner admin token on console execution and publication endpoints', async () => {
+    const nonAdmin = await auth.token({ realm_access: { roles: [] } });
+    for (const path of [
+      `delegations/${demoIds.delegation}/call`,
+      `delegations/${demoIds.delegation}/publications`,
+      `publications/${randomUUID()}/publish`,
+      'connectors',
+    ]) {
+      const response = await fetch(`http://127.0.0.1:4300/admin/v1/${path}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${nonAdmin}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      expect(response.status).toBe(403);
+    }
+    expect(dispatches).toBe(0);
+  });
+});
 describe('HTTP authentication and real MCP protocol', () => {
   it('exposes uncertain outcomes separately from denials and records request latency once', async () => {
     const client = new Client(
@@ -588,6 +818,67 @@ describe('HTTP authentication and real MCP protocol', () => {
       const result = await client.callTool({ name: 'github__list_issues', arguments: args() });
       expect(result.isError).not.toBe(true);
       expect(dispatches).toBe(1);
+    } finally {
+      await client.close();
+    }
+  });
+  it('round-trips policy versions from CockroachDB through the owner console API', async () => {
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    const state = await (await fetch('http://127.0.0.1:4300/admin/v1/state', { headers })).json();
+    const selected = state.delegations.find((d: { id: string }) => d.id === demoIds.delegation);
+    expect(typeof selected.policy_version).toBe('number');
+    const response = await fetch(
+      `http://127.0.0.1:4300/admin/v1/delegations/${demoIds.delegation}/policy`,
+      {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          version: selected.policy_version,
+          agentPolicy: defaultPolicy,
+          ownerPolicy: defaultPolicy,
+        }),
+      },
+    );
+    expect(response.status).toBe(204);
+    const stale = await fetch(
+      `http://127.0.0.1:4300/admin/v1/delegations/${demoIds.delegation}/policy`,
+      {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          version: selected.policy_version,
+          agentPolicy: defaultPolicy,
+          ownerPolicy: defaultPolicy,
+        }),
+      },
+    );
+    expect(stale.status).toBe(409);
+  });
+  it('supports a conventional MCP initialization client with the same enforcement', async () => {
+    const client = new Client(
+      { name: 'legacy-client', version: '1' },
+      { versionNegotiation: { mode: 'legacy' } },
+    );
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(c.RESOURCE_URI), {
+        requestInit: { headers: { Authorization: `Bearer ${token}` } },
+      }),
+    );
+    try {
+      expect((await client.listTools()).tools).toHaveLength(3);
+      const result = await client.callTool({ name: 'github__list_issues', arguments: args() });
+      expect(result.isError).not.toBe(true);
+      expect(dispatches).toBe(1);
+      await client.callTool({
+        name: 'github__get_file_contents',
+        arguments: args({ path: 'README.md' }),
+      });
+      const denied = await client.callTool({
+        name: 'github__create_issue',
+        arguments: args({ title: 'x', body: 'x' }),
+      });
+      expect(denied.isError).toBe(true);
+      expect(JSON.stringify(denied)).toContain('private_to_external_sink');
     } finally {
       await client.close();
     }

@@ -32,7 +32,7 @@ try {
       'start-single-node',
       '--insecure',
       '--listen-addr=127.0.0.1:26267',
-      '--http-addr=127.0.0.1:18081',
+      '--http-addr=127.0.0.1:18082',
       '--store=.local/cockroach-data',
       '--cache=64MiB',
       '--max-sql-memory=128MiB',
@@ -52,10 +52,12 @@ try {
     }
   }
 }
-await probe.pool.query('CREATE DATABASE IF NOT EXISTS gateway_demo');
+const databaseName = process.env.DEMO_DATABASE_NAME ?? 'gateway_demo';
+if (!/^gateway_[a-z0-9_]+$/.test(databaseName)) throw new Error('Invalid demo database name');
+await probe.pool.query(`CREATE DATABASE IF NOT EXISTS ${databaseName}`);
 await probe.close();
 const owner = new URL(adminUrl);
-owner.pathname = '/gateway_demo';
+owner.pathname = `/${databaseName}`;
 const env = {
   ...process.env,
   MODE: 'demo',
