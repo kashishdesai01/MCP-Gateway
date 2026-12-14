@@ -1,4 +1,4 @@
-FROM node:22.23.2-bookworm-slim AS build
+FROM node:26.15.0-bookworm-slim AS build
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
@@ -7,7 +7,7 @@ RUN npm run check && npm run format:check && npm prune --omit=dev
 FROM build AS test
 RUN npm ci
 CMD ["npm", "run", "test:integration"]
-FROM node:22.23.2-bookworm-slim
+FROM node:26.15.0-bookworm-slim
 ENV NODE_ENV=production MODE=production
 WORKDIR /app
 COPY --from=build --chown=node:node /app/package*.json ./
