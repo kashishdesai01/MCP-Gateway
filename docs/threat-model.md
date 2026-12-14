@@ -22,3 +22,7 @@ The attacker controls an agent's tool arguments and can fully influence its prom
 | SSRF / token forwarding                         | Exact GitHub endpoint; fixture loopback only in demo; redirects rejected | Trusted DNS/TLS and upstream service remain dependencies                               |
 
 General SQL execution is deliberately absent. No claim depends on a parser denylist being a complete SQL sandbox. Demo content is synthetic, including the salary value and private canary.
+
+## Reviewed publication boundary
+
+The owner may explicitly release one exact issue after private exposure. This is intentional declassification by a trusted human, not proof that the payload contains no secrets. The server does not infer safety from prose or redact issue arguments. Human review must inspect the complete destination, title and body. Both policies, current tool approval, ownership and revocation still apply. Review consumption, dispatch intent, exposure and audit commit together. Changed policy versions or tool definitions invalidate unused reviews; expired reviews cannot dispatch. Unknown outcomes cannot be redispatched with the consumed review. Headless agents must never receive the owner's admin token.
