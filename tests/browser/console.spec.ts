@@ -22,11 +22,17 @@ test('console signs in, executes MCP, verifies audit, and simulates a denial', a
   await page.getByLabel('Repository', { exact: true }).fill('unapproved/private');
   await page.getByRole('button', { name: 'Simulate', exact: true }).click();
   await expect(page.locator('.simulator pre')).toContainText('"allowed": false');
+  // Font metrics vary between desktop Chrome and Linux Chromium. Check the
+  // complete header controls at several narrow widths rather than clipping them.
+  for (const width of [320, 360, 390, 768]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(page.getByRole('button', { name: 'Sign out', exact: true })).toBeVisible();
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+  }
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: '.local/reports/console-mobile.png', fullPage: true });
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
-    true,
-  );
   expect(errors).toEqual([]);
 });
 

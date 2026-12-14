@@ -672,7 +672,17 @@ footer {
     width: calc(100% - 68px);
   }
   header {
-    padding: 0 18px;
+    height: auto;
+    min-height: 76px;
+    padding: 16px 18px;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  header > div {
+    min-width: 0;
+    max-width: 100%;
+    flex-wrap: wrap;
+    gap: 8px;
   }
   .content {
     padding: 25px 18px;
